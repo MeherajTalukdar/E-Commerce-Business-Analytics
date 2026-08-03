@@ -1,22 +1,33 @@
-# Retail Inventory & Demand Planning Analysis (SQL)
+# Retail Analytics: Inventory, Demand Planning & Customer Insights (SQL)
 
-A PostgreSQL portfolio project focused on **inventory optimization, demand forecasting accuracy, and fulfillment performance** for a retail/apparel business selling products across multiple SKUs, sizes, and warehouses.
+A PostgreSQL portfolio project spanning two analytical domains for a retail/apparel business: **inventory optimization & demand forecasting** (stock levels, sell-through, fulfillment) and **customer & marketing analytics** (RFM segmentation, churn, acquisition economics).
 
-The analysis moves through nine business questions that a retail analytics or merchandising team would realistically ask — from "what's overstocked?" to "how accurate were our seasonal forecasts?" — using progressively more advanced SQL techniques (chained CTEs, window functions, statistical aggregates, and conditional aggregation).
+The analysis moves through fifteen business questions that a retail analytics team would realistically field — from "what's overstocked?" to "which channel has the best CAC-to-CLV ratio?" — using progressively more advanced SQL techniques (chained CTEs, window functions, statistical aggregates, and conditional aggregation).
 
 ---
 
 ## Business Questions Answered
 
+**Inventory & Demand Planning**
+
 1. Which SKUs/categories are overstocked vs. understocked by warehouse/region?
 2. What's the stock-to-sales ratio by category — what's not moving?
 3. What % of revenue comes from the top 10% of products (revenue concentration)?
-4. What's the on-time delivery rate by carrier?
+4. What's the on-time delivery rate by carrier, region, and warehouse?
 5. Is there a correlation between product rating and return rate?
 6. How many days of inventory remain per product, based on recent sales velocity?
 7. Which sizes sell out fastest (size-curve analysis)?
 8. Which SKUs are markdown/clearance candidates (aged stock, low sell-through)?
 9. How accurate were seasonal demand forecasts vs. actual sales?
+10. How has actual-vs-estimated delivery performance trended month over month?
+11. How do warehouses compare on fulfillment efficiency (processing time, on-time rate, shipping cost, damage rate)?
+
+**Customer & Marketing Analytics**
+
+12. How do customers segment by Recency, Frequency, and Monetary value (RFM)?
+13. What's the churn rate by acquisition channel?
+14. What's the conversion rate between first-time and repeat purchasers?
+15. Which marketing channel/campaign drove each order, and how does Customer Acquisition Cost (CAC) compare to Customer Lifetime Value (CLV) by channel?
 
 ## Schema Overview
 
@@ -24,12 +35,15 @@ The analysis moves through nine business questions that a retail analytics or me
 |---|---|
 | `products` / `product_categories` | Product catalog and category hierarchy |
 | `product_skus` | SKU-level detail (size, creation date) under each product |
+| `customers` | Customer profile and acquisition channel |
 | `orders` / `order_items` | Order headers and line-item sales |
 | `inventory` | Stock quantity by SKU/warehouse, restock dates |
-| `shipments` | Carrier and delivery tracking per order |
+| `warehouses` | Warehouse name, city, state per fulfillment location |
+| `shipments` | Carrier, shipping cost, damage flag, and delivery tracking per order |
 | `returns` | Returned order items |
 | `reviews` | Product ratings |
 | `demand_forecast` | Forecasted monthly demand by product |
+| `marketing_campaigns` | Campaign, channel, and budget detail |
 
 ## Key SQL Techniques Demonstrated
 
@@ -43,6 +57,12 @@ The analysis moves through nine business questions that a retail analytics or me
 - **NULL-safe joins** — `COALESCE()` to zero-fill products/SKUs with no sales, returns, or stock activity
 - **Sample-size guards** — minimum sales/review thresholds before computing rates, to avoid noisy small-sample outliers
 - **Business-metric derivation** — stock-to-sales ratio, sell-through %, days-of-inventory-remaining, and forecast absolute-error % as reusable analytical patterns
+- **RFM scoring** — three independent `NTILE(5)` window functions (recency, frequency, monetary) computed in a single pass over the same customer base
+- **First-touch attribution** — joining each order back to a customer's *first* order timestamp to correctly credit acquisition to the originating campaign, rather than crediting every later order too
+- **Anchored "as-of" date logic** — using a fixed reference date tied to the dataset's generation point (documented inline) instead of `CURRENT_DATE`, so churn/recency results stay reproducible on static data
+- **Duration math via `EXTRACT(EPOCH FROM ...)`** — converting a timestamp difference into hours for processing-time metrics, since PostgreSQL interval subtraction alone isn't directly usable in arithmetic
+- **Multi-dimension `GROUP BY`** — rolling on-time delivery up by warehouse, region, and carrier simultaneously instead of one dimension at a time
+- **Trend analysis with `DATE_TRUNC`** — bucketing delivery performance by month to expose whether fulfillment is improving or degrading over time, rather than reporting one static aggregate
 
 ---
 
@@ -135,30 +155,34 @@ SELECT
 FROM top;
 ```
 
-### 4. On-Time Delivery Rate by Carrier
+### 4. On-Time Delivery Rate by Carrier, Region & Warehouse
 
 ```sql
 WITH on_time AS (
     SELECT
-        carrier_name,
+        w.warehouse_name,
+        w.state                AS region,
+        s.carrier_name,
         o.order_id,
-        order_estimated_delivery_date,
-        order_delivered_customer_date,
-        order_estimated_delivery_date::date - order_delivered_customer_date::date AS delivery_day
-    FROM orders AS o
-    LEFT JOIN shipments AS s ON o.order_id = s.order_id
-    WHERE order_delivered_customer_date IS NOT NULL
+        (o.order_estimated_delivery_date::date - o.order_delivered_customer_date::date) AS delivery_day
+    FROM orders o
+    LEFT JOIN warehouses w ON o.warehouse_id = w.warehouse_id
+    LEFT JOIN shipments s  ON o.order_id = s.order_id
+    WHERE o.order_delivered_customer_date IS NOT NULL
 )
 SELECT
+    warehouse_name,
+    region,
     carrier_name,
-    COUNT(delivery_day) AS total_delivery,
-    COUNT(delivery_day) FILTER (WHERE delivery_day >= 0) AS on_time_delivery,
+    COUNT(delivery_day)                                        AS total_delivered,
+    COUNT(delivery_day) FILTER (WHERE delivery_day >= 0)       AS on_time_delivered,
     ROUND(
-        COUNT(delivery_day) FILTER (WHERE delivery_day >= 0) * 100.0 / COUNT(delivery_day),
-        2
-    ) AS percentage
+        COUNT(delivery_day) FILTER (WHERE delivery_day >= 0) * 100.0
+        / NULLIF(COUNT(delivery_day), 0)
+    , 1) AS on_time_pct
 FROM on_time
-GROUP BY carrier_name;
+GROUP BY warehouse_name, region, carrier_name
+ORDER BY on_time_pct DESC;
 ```
 
 ### 5. Correlation Between Rating and Return Rate
@@ -344,6 +368,238 @@ LEFT JOIN actual_sales a ON a.product_id = df.product_id AND a.sales_month = df.
 ORDER BY df.forecast_month, abs_error_pct DESC;
 ```
 
+### 10. Actual vs. Estimated Delivery Time Performance (Trend Over Time)
+
+```sql
+SELECT
+    DATE_TRUNC('month', o.order_purchase_timestamp)::date AS order_month,
+    COUNT(*) AS delivered_orders,
+    ROUND(AVG(
+        o.order_delivered_customer_date::date - o.order_estimated_delivery_date
+    ), 2) AS avg_delivery_delta_days,
+    ROUND(
+        COUNT(*) FILTER (WHERE o.order_delivered_customer_date::date > o.order_estimated_delivery_date)::numeric
+        / COUNT(*) * 100
+    , 1) AS pct_late
+FROM orders o
+WHERE o.order_delivered_customer_date IS NOT NULL
+GROUP BY order_month
+ORDER BY order_month;
+```
+
+### 11. Warehouse-to-Warehouse Fulfillment Efficiency Comparison
+
+```sql
+WITH warehouse_fulfillment AS (
+    SELECT
+        w.warehouse_id,
+        w.warehouse_name,
+        w.city,
+        w.state,
+        COUNT(DISTINCT o.order_id) AS total_orders,
+        ROUND(AVG(EXTRACT(EPOCH FROM (o.order_delivered_carrier_date - o.order_approved_at)) / 3600), 1) AS avg_processing_hours,
+        COUNT(o.order_id) FILTER (WHERE o.order_delivered_customer_date IS NOT NULL) AS delivered_orders,
+        COUNT(o.order_id) FILTER (WHERE o.order_delivered_customer_date::date <= o.order_estimated_delivery_date) AS on_time_orders,
+        ROUND(AVG(s.shipping_cost), 2) AS avg_shipping_cost,
+        ROUND(
+            COUNT(*) FILTER (WHERE s.is_damaged)::numeric / NULLIF(COUNT(s.shipment_id), 0) * 100
+        , 2) AS damage_rate_pct
+    FROM warehouses w
+    LEFT JOIN orders o     ON o.warehouse_id = w.warehouse_id
+    LEFT JOIN shipments s  ON s.order_id = o.order_id
+    GROUP BY w.warehouse_id, w.warehouse_name, w.city, w.state
+)
+SELECT
+    warehouse_name,
+    city,
+    state,
+    total_orders,
+    avg_processing_hours,
+    delivered_orders,
+    ROUND(on_time_orders::numeric / NULLIF(delivered_orders, 0) * 100, 1) AS on_time_pct,
+    avg_shipping_cost,
+    damage_rate_pct
+FROM warehouse_fulfillment
+ORDER BY on_time_pct DESC;
+```
+
+### 12. RFM Segmentation (Recency, Frequency, Monetary)
+
+```sql
+-- Reference date DATE '2026-07-29' matches this dataset's generation anchor.
+-- Swap for CURRENT_DATE when using live/production data.
+
+WITH customer_orders AS (
+    SELECT
+        c.customer_id,
+        CONCAT(c.first_name, ' ', c.last_name)   AS full_name,
+        MAX(o.order_purchase_timestamp)::date    AS last_purchase_date,
+        COUNT(DISTINCT o.order_id)               AS order_count,
+        COALESCE(SUM(oi.price * oi.quantity), 0) AS total_spend
+    FROM customers c
+    LEFT JOIN orders o
+        ON c.customer_id = o.customer_id
+        AND o.order_status <> 'cancelled'
+    LEFT JOIN order_items oi ON oi.order_id = o.order_id
+    GROUP BY c.customer_id, CONCAT(c.first_name, ' ', c.last_name)
+),
+rfm_base AS (
+    SELECT
+        customer_id,
+        full_name,
+        last_purchase_date,
+        COALESCE(DATE '2026-07-29' - last_purchase_date, 99999) AS days_since_last_purchase,
+        order_count,
+        total_spend
+    FROM customer_orders
+)
+SELECT
+    customer_id,
+    full_name,
+    last_purchase_date,
+    days_since_last_purchase,
+    order_count,
+    total_spend,
+    NTILE(5) OVER (ORDER BY days_since_last_purchase DESC) AS r_score,  -- 5 = most recent
+    NTILE(5) OVER (ORDER BY order_count ASC)               AS f_score, -- 5 = most frequent
+    NTILE(5) OVER (ORDER BY total_spend ASC)                AS m_score  -- 5 = highest spend
+FROM rfm_base
+ORDER BY total_spend DESC;
+```
+
+### 13. Churn Definition & Churn Rate by Segment
+
+```sql
+WITH last_activity AS (
+    SELECT
+        customer_id,
+        MAX(order_purchase_timestamp) AS last_purchase_date
+    FROM orders
+    WHERE order_status <> 'cancelled'
+    GROUP BY customer_id
+),
+churn_flagged AS (
+    SELECT
+        la.customer_id,
+        acquisition_channel,
+        la.last_purchase_date,
+        DATE '2026-07-29' - la.last_purchase_date AS since_last_purchase_date,
+        CASE
+            WHEN DATE '2026-07-29' - la.last_purchase_date > INTERVAL '90 days' THEN 1
+            ELSE 0
+        END AS is_churned
+    FROM last_activity la
+    LEFT JOIN customers mc ON la.customer_id = mc.customer_id
+)
+SELECT
+    acquisition_channel,
+    COUNT(*) AS total_customers,
+    SUM(is_churned) AS churned_customers,
+    ROUND(SUM(is_churned)::numeric / COUNT(*) * 100, 1) AS churn_rate_pct
+FROM churn_flagged
+GROUP BY acquisition_channel;
+```
+
+### 14. First-Purchase vs. Repeat-Purchase Conversion Rate
+
+```sql
+WITH order_type AS (
+    SELECT
+        customer_id,
+        COUNT(DISTINCT order_id) AS total_order
+    FROM orders
+    WHERE order_status <> 'cancelled'
+    GROUP BY customer_id
+)
+SELECT
+    CASE
+        WHEN total_order = 1 THEN 'First-purchase'
+        ELSE 'Repeat-purchase'
+    END AS customer_type,
+    COUNT(*) AS num_customer,
+    SUM(COUNT(*)) OVER () AS total_cust,
+    ROUND(COUNT(*) / SUM(COUNT(*)) OVER () * 100, 2) AS percentage
+FROM order_type
+GROUP BY
+    CASE
+        WHEN total_order = 1 THEN 'First-purchase'
+        ELSE 'Repeat-purchase'
+    END;
+```
+
+### 15. Channel Attribution & CAC vs. CLV by Channel
+
+```sql
+-- Which campaign/source drove the order?
+WITH order_revenue AS (
+    SELECT
+        order_id,
+        SUM((price - discount_amount) * quantity) AS revenue
+    FROM order_items
+    GROUP BY order_id
+)
+SELECT
+    COALESCE(mc.channel, 'Organic / Direct')  AS channel,
+    COALESCE(mc.campaign_name, 'No Campaign') AS campaign_name,
+    COUNT(DISTINCT o.order_id)                AS total_orders,
+    ROUND(SUM(orv.revenue), 2)                AS total_revenue,
+    ROUND(AVG(orv.revenue), 2)                AS avg_order_value
+FROM orders o
+LEFT JOIN marketing_campaigns mc ON mc.campaign_id = o.campaign_id
+LEFT JOIN order_revenue orv       ON orv.order_id = o.order_id
+WHERE o.order_status <> 'cancelled'
+GROUP BY channel, campaign_name
+ORDER BY total_revenue DESC;
+```
+
+```sql
+-- CAC vs. CLV by channel (first-touch attribution)
+WITH first_order AS (
+    SELECT
+        customer_id,
+        MIN(order_purchase_timestamp) AS first_order_ts
+    FROM orders
+    WHERE order_status <> 'cancelled'
+    GROUP BY customer_id
+),
+-- a customer only counts as "acquired" by a campaign if that campaign
+-- was tied to their very FIRST order (first-touch attribution)
+acquired_customers AS (
+    SELECT
+        o.campaign_id,
+        COUNT(DISTINCT o.customer_id) AS new_customers
+    FROM orders o
+    JOIN first_order fo
+        ON fo.customer_id = o.customer_id
+       AND fo.first_order_ts = o.order_purchase_timestamp
+    WHERE o.campaign_id IS NOT NULL
+      AND o.order_status <> 'cancelled'
+    GROUP BY o.campaign_id
+),
+campaign_revenue AS (
+    SELECT
+        o.campaign_id,
+        SUM((oi.price - oi.discount_amount) * oi.quantity) AS revenue
+    FROM orders o
+    JOIN order_items oi ON oi.order_id = o.order_id
+    WHERE o.order_status <> 'cancelled'
+      AND o.campaign_id IS NOT NULL
+    GROUP BY o.campaign_id
+)
+SELECT
+    mc.channel,
+    SUM(mc.budget)                                                             AS total_spend,
+    SUM(COALESCE(ac.new_customers, 0))                                         AS total_new_customers,
+    SUM(COALESCE(cr.revenue, 0))                                               AS total_revenue,
+    ROUND(SUM(mc.budget) / NULLIF(SUM(COALESCE(ac.new_customers, 0)), 0), 2)   AS cac,
+    ROUND(SUM(COALESCE(cr.revenue, 0)) / NULLIF(SUM(COALESCE(ac.new_customers, 0)), 0), 2) AS clv
+FROM marketing_campaigns mc
+LEFT JOIN acquired_customers ac ON ac.campaign_id = mc.campaign_id
+LEFT JOIN campaign_revenue cr   ON cr.campaign_id = mc.campaign_id
+GROUP BY mc.channel
+ORDER BY cac;
+```
+
 ---
 
 ## Key Learnings
@@ -354,11 +610,17 @@ ORDER BY df.forecast_month, abs_error_pct DESC;
 - **`COALESCE` after `LEFT JOIN`, not before** — SKUs/products with zero sales, zero returns, or zero stock need to resolve to `0`, not `NULL`, before they're used in downstream arithmetic.
 - **`NTILE()` for concentration analysis** — a clean way to answer "top X% of Y" questions without manually computing percentile cutoffs.
 - **Sample-size guards protect correlation results** — requiring a minimum sales count and review count before computing `CORR()` avoids a coefficient driven by one or two noisy low-volume products.
+- **First-touch, not last-touch, for acquisition credit** — joining `orders` to a customer's `MIN(order_purchase_timestamp)` ensures CAC is calculated against the channel that actually brought the customer in, not whichever channel happened to touch their most recent order.
+- **A documented "as-of" date beats `CURRENT_DATE` for reproducible portfolio work** — pinning RFM/churn calculations to a fixed reference date, with a one-line comment on how to swap it back for live data, keeps results stable for anyone reviewing the query later.
+- **Window functions over `GROUP BY` for share-of-total** — `SUM(COUNT(*)) OVER ()` computes each segment's percentage of the whole without a second self-join or subquery.
+- **`EXTRACT(EPOCH FROM ...)` to turn intervals into usable numbers** — `order_approved_at` to `order_delivered_carrier_date` is an interval; dividing its epoch seconds by 3600 gives a plain "processing hours" figure that's easy to average and compare across warehouses.
+- **Monthly trend beats a single point-in-time average** — grouping delivery delta and late-rate by `DATE_TRUNC('month', ...)` surfaces whether fulfillment is getting better or worse, which a single overall average would hide.
+- **One fact table, multiple grouping grains** — the same `warehouses` → `orders` → `shipments` join answers both a carrier/region/warehouse on-time breakdown and a warehouse-only efficiency scorecard, just by changing the `GROUP BY` columns.
 
 ## Tools
 
 - **Database:** PostgreSQL
-- **Techniques:** CTEs, window functions (`NTILE`), aggregate functions (`CORR`, `FILTER`), date/interval arithmetic, NULL-safe division
+- **Techniques:** CTEs, window functions (`NTILE`, `SUM() OVER ()`), aggregate functions (`CORR`, `FILTER`), date/interval arithmetic (`EXTRACT(EPOCH ...)`, `DATE_TRUNC`), NULL-safe division, first-touch attribution logic
 
 ---
 
